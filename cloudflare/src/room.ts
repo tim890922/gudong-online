@@ -13,6 +13,7 @@ import { applyAction } from './engine/game'
 import { defaultSettings, findPlayer, playerByToken, type PlayerInfo, type Room } from './engine/models'
 import { cryptoRng } from './engine/rng'
 import { buildView } from './engine/views'
+import { captureError, monitorOf, type Presence, type RoomEvent } from './monitor'
 
 const CLOSE_REMOVED = 4001
 const CLOSE_UNKNOWN = 4004
@@ -40,6 +41,9 @@ export class GameRoom extends DurableObject<Env> {
   private room: Room | null = null
   private alarmSet = false
   private readonly ttlMs: number
+  /** 回報給監控的內容；排隊送出，順序才不會亂 */
+  private reports: Promise<void> = Promise.resolve()
+  private reported = ''
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -70,6 +74,7 @@ export class GameRoom extends DurableObject<Env> {
       updated_at: now,
       games_played: 0,
     })
+    this.report('created')
     return { code, player_id: player.id, token: player.token }
   }
 
@@ -96,7 +101,20 @@ export class GameRoom extends DurableObject<Env> {
     const player = newPlayer(name, room)
     await this.save({ ...room, players: [...room.players, player], updated_at: Date.now() })
     this.broadcast()
+    this.report('joined')
     return { code: room.code, player_id: player.id, token: player.token }
+  }
+
+  /** 監控用：目前在線人數；房間不存在時回傳 null。 */
+  async presence(): Promise<Presence | null> {
+    const room = this.current()
+    if (!room) return null
+    return {
+      code: room.code,
+      online: this.connected().size,
+      players: room.players.length,
+      phase: room.game?.stage ?? 'lobby',
+    }
   }
 
   // ------------------------------------------------------------ WebSocket
@@ -113,6 +131,7 @@ export class GameRoom extends DurableObject<Env> {
       // tag 記錄這條連線屬於哪位玩家，休眠後也查得到
       this.ctx.acceptWebSocket(server, [player.id])
       this.broadcast()
+      this.report()
     } else {
       server.accept()
       closeWith(server, '房間不存在或身分已失效', CLOSE_UNKNOWN)
@@ -133,7 +152,13 @@ export class GameRoom extends DurableObject<Env> {
     if (msg.type === 'ping') {
       ws.send(PONG)
     } else if (msg.type === 'action') {
-      const error = await this.handle(pid, msg.action)
+      let error: string | null
+      try {
+        error = await this.handle(pid, msg.action)
+      } catch (e) {
+        this.ctx.waitUntil(captureError(this.env, 'room.action', e))
+        error = '伺服器發生錯誤，請再試一次'
+      }
       if (error) ws.send(JSON.stringify({ type: 'error', message: error }))
     }
   }
@@ -145,10 +170,12 @@ export class GameRoom extends DurableObject<Env> {
       // runtime 可能已經自動回覆了關閉
     }
     this.broadcast()
+    this.report()
   }
 
   async webSocketError(): Promise<void> {
     this.broadcast()
+    this.report()
   }
 
   /** 處理一個玩家操作，回傳錯誤訊息（成功則為 null）。 */
@@ -172,14 +199,46 @@ export class GameRoom extends DurableObject<Env> {
       if (p && !findPlayer(draft, p)) closeWith(ws, '你已離開房間', CLOSE_REMOVED)
     }
     this.broadcast()
+    if (!room.game && draft.game) this.report('started')
+    else if (room.game?.stage !== 'ended' && draft.game?.stage === 'ended') this.report('finished')
+    else this.report()
     return null
+  }
+
+  private openSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN)
+  }
+
+  /** 目前有連線的玩家 ID（同一人開多個分頁只算一次）。 */
+  private connected(): Set<string> {
+    return new Set(
+      this.openSockets()
+        .map((ws) => this.playerOf(ws))
+        .filter((p) => p !== null),
+    )
+  }
+
+  /** 人數或階段有變才告訴監控。不等結果，失敗也不影響遊戲。 */
+  private report(event?: RoomEvent): void {
+    this.reports = this.reports.then(async () => {
+      try {
+        const presence = await this.presence()
+        const key = JSON.stringify(presence)
+        if (!presence || (!event && key === this.reported)) return
+        await monitorOf(this.env).reportRoom(presence, event)
+        this.reported = key
+      } catch (e) {
+        console.error('人數回報失敗', e)
+      }
+    })
+    this.ctx.waitUntil(this.reports)
   }
 
   private broadcast(): void {
     const room = this.room
     if (!room) return
-    const sockets = this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN)
-    const connected = new Set(sockets.map((ws) => this.playerOf(ws)).filter((p) => p !== null))
+    const sockets = this.openSockets()
+    const connected = this.connected()
     const messages = new Map<string, string>()
     for (const ws of sockets) {
       const pid = this.playerOf(ws)
@@ -219,6 +278,16 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async destroy(): Promise<void> {
+    const code = this.room?.code
+    if (code) {
+      this.reported = ''
+      this.reports = this.reports.then(() =>
+        monitorOf(this.env)
+          .roomGone(code)
+          .catch((e: unknown) => console.error('人數回報失敗', e)),
+      )
+      this.ctx.waitUntil(this.reports)
+    }
     this.room = null
     this.alarmSet = false
     await this.ctx.storage.deleteAll()

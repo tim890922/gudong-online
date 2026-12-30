@@ -4,6 +4,8 @@
  */
 
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -16,18 +18,43 @@ const persistDir = mkdtempSync(join(tmpdir(), 'gudong-test-'))
 let worker: Worker
 let base: URL
 
+const ADMIN = { username: 'boss', password: 'correct horse battery staple' }
+/** 假的 Slack：記下收到的告警 */
+const pushed: string[] = []
+const webhook = createServer((req, res) => {
+  let body = ''
+  req.on('data', (chunk) => (body += chunk))
+  req.on('end', () => {
+    pushed.push(JSON.parse(body).text)
+    res.end('ok')
+  })
+})
+
 async function start(): Promise<void> {
   worker = await unstable_startWorker({
     config: 'wrangler.jsonc',
-    bindings: { PUBLIC_BASE_URL: { type: 'plain_text', value: 'https://game.example.com/' } },
+    bindings: {
+      PUBLIC_BASE_URL: { type: 'plain_text', value: 'https://game.example.com/' },
+      GOOGLE_SITE_VERIFICATION: { type: 'plain_text', value: 'google-code' },
+      ADMIN_USERNAME: { type: 'plain_text', value: ADMIN.username },
+      ADMIN_PASSWORD: { type: 'plain_text', value: ADMIN.password },
+      ALERT_WEBHOOK_URL: {
+        type: 'plain_text',
+        value: `http://127.0.0.1:${(webhook.address() as AddressInfo).port}/`,
+      },
+    },
     dev: { server: { port: 0 }, inspector: false, persist: persistDir, logLevel: 'warn' },
   })
   base = await worker.url
 }
 
-beforeAll(start, 60_000)
+beforeAll(async () => {
+  await new Promise<void>((resolve) => webhook.listen(0, '127.0.0.1', resolve))
+  await start()
+}, 60_000)
 afterAll(async () => {
   await worker.dispose()
+  webhook.close()
   rmSync(persistDir, { recursive: true, force: true })
 })
 
@@ -234,6 +261,188 @@ test('前端 SPA', async () => {
   expect(index).toContain('<div id="app">')
   const js = index.match(/src="(\/assets\/[^"]+\.js)"/)![1]
   expect((await get(js)).headers.get('content-type')).toContain('javascript')
-  expect(await (await get('/r/ABCD')).text()).toBe(index)
-  expect(await (await get('/rules')).text()).toBe(index)
+  for (const path of ['/r/ABCD', '/rules', '/admin']) {
+    const res = await get(path)
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain(js)
+  }
+})
+
+describe('SEO', () => {
+  test('首頁和規則頁可以收錄，各有自己的標題與 canonical', async () => {
+    const home = await get('/')
+    expect(home.headers.get('x-robots-tag')).toBeNull()
+    const html = await home.text()
+    expect(html).toContain('<link rel="canonical" href="https://game.example.com/" />')
+    expect(html).toContain('<meta name="google-site-verification" content="google-code" />')
+    expect(html).toContain('content="https://game.example.com/og.png"')
+    const ld = JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/)![1])
+    expect(ld.url).toBe('https://game.example.com/')
+
+    for (const path of ['/rules', '/rules/']) {
+      const rules = await (await get(path)).text()
+      expect(rules).toContain('<link rel="canonical" href="https://game.example.com/rules" />')
+      expect(rules.match(/<title>(.*)<\/title>/)![1]).toContain('規則速查')
+      expect(rules.match(/name="description"/g)).toHaveLength(1)
+    }
+  })
+
+  test('房間和後台不收錄', async () => {
+    for (const path of ['/r/ABCD', '/admin']) {
+      const res = await get(path)
+      expect(res.headers.get('x-robots-tag')).toBe('noindex')
+      expect(await res.text()).not.toContain('canonical')
+    }
+  })
+
+  test('robots.txt 與 sitemap.xml', async () => {
+    expect(await (await get('/robots.txt')).text()).toContain('Sitemap: https://game.example.com/sitemap.xml')
+    const sitemap = await get('/sitemap.xml')
+    expect(sitemap.headers.get('content-type')).toContain('xml')
+    expect((await sitemap.text()).match(/<loc>.*?<\/loc>/g)).toEqual([
+      '<loc>https://game.example.com/</loc>',
+      '<loc>https://game.example.com/rules</loc>',
+    ])
+  })
+})
+
+describe('後台', () => {
+  /** 每個測試用不同的來源 IP，登入失敗次數才不會互相影響。 */
+  function call(path: string, options: { body?: unknown; cookie?: string; ip?: string; type?: string } = {}) {
+    return fetch(new URL(`/api/admin/${path}`, base), {
+      method: options.body === undefined ? 'GET' : 'POST',
+      headers: {
+        'Content-Type': options.type ?? 'application/json',
+        'CF-Connecting-IP': options.ip ?? '192.0.2.1',
+        ...(options.cookie && { Cookie: options.cookie }),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    })
+  }
+  async function login(): Promise<string> {
+    const res = await call('login', { body: ADMIN })
+    expect(res.status).toBe(200)
+    return res.headers.get('set-cookie')!.split(';')[0]
+  }
+  async function overview(cookie: string, pred: (o: Json) => boolean = () => true): Promise<Json> {
+    const deadline = Date.now() + 5000
+    for (;;) {
+      const res = await call('overview?range=24h&offset=480', { cookie })
+      expect(res.status).toBe(200)
+      const data = await res.json()
+      if (pred(data)) return data
+      if (Date.now() > deadline) throw new Error(`等不到資料：${JSON.stringify({ ...data, online: 0, bars: 0 })}`)
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  }
+  function clientError(body: unknown, ip = '192.0.2.50'): Promise<Response> {
+    return fetch(new URL('/api/client-errors', base), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+      body: JSON.stringify(body),
+    })
+  }
+
+  test('沒登入什麼都看不到', async () => {
+    expect((await call('overview')).status).toBe(401)
+    expect((await call('overview', { cookie: `gudong_admin=${'0'.repeat(64)}` })).status).toBe(401)
+    expect((await call('test-alert', { body: {} })).status).toBe(401)
+    expect((await call('errors/0123456789abcdef/resolve', { body: {} })).status).toBe(401)
+    // 跨站表單送不出 JSON
+    expect((await call('login', { body: ADMIN, type: 'text/plain' })).status).toBe(415)
+  })
+
+  test('登入、登出', async () => {
+    const res = await call('login', { body: ADMIN })
+    expect(res.headers.get('set-cookie')).toMatch(/HttpOnly; SameSite=Strict/)
+    const cookie = await login()
+    expect((await call('overview', { cookie })).status).toBe(200)
+    expect((await call('overview?range=1y', { cookie })).status).toBe(422)
+    expect((await call('logout', { cookie, body: {} })).status).toBe(200)
+    expect((await call('overview', { cookie })).status).toBe(401)
+  })
+
+  test('同一來源連續失敗會被鎖住，密碼正確也不行；其他來源不受影響', async () => {
+    const wrong = { username: ADMIN.username, password: 'guess' }
+    const ip = '2001:db8:1:2::1'
+    const results = await Promise.all(Array.from({ length: 8 }, () => call('login', { body: wrong, ip })))
+    expect(results.map((r) => r.status).sort()).toEqual([401, 401, 401, 401, 401, 429, 429, 429])
+    expect((await call('login', { body: ADMIN, ip: '2001:db8:1:2:ffff::9' })).status).toBe(429)
+    expect((await call('login', { body: ADMIN, ip: '2001:db8:1:3::1' })).status).toBe(200)
+  })
+
+  test('線上人數跟著連線變動', async () => {
+    const cookie = await login()
+    const host = await create()
+    const guest = await (await join_(host.code, '路人')).json()
+    const room = (o: Json) => o.rooms.find((r: Json) => r.code === host.code)
+    const hws = await phone(host.code, host.token)
+    const again = await phone(host.code, host.token) // 同一人開兩個分頁只算一人
+    const gws = await phone(host.code, guest.token)
+
+    const full = await overview(cookie, (o) => room(o)?.online === 2)
+    expect(room(full)).toMatchObject({ players: 2, phase: 'lobby' })
+    expect(full.live.online).toBeGreaterThanOrEqual(2)
+    expect(full.online).toHaveLength(288)
+    expect(full.online.at(-1).online).toBeGreaterThanOrEqual(2)
+    expect(full.bars).toHaveLength(24)
+    expect(full.totals.rooms_created).toBeGreaterThan(0)
+    expect(JSON.stringify(full)).not.toContain('路人')
+
+    gws.ws.close()
+    await overview(cookie, (o) => room(o)?.online === 1)
+    hws.act({ type: 'leave' })
+    await overview(cookie, (o) => !room(o)) // 房間還在，但沒有人在線
+    again.ws.close()
+    const last = await phone(host.code, guest.token)
+    await overview(cookie, (o) => room(o)?.players === 1)
+    last.act({ type: 'leave' })
+    await overview(cookie, (o) => !room(o))
+  }, 20_000)
+
+  test('開局會計入統計', async () => {
+    const cookie = await login()
+    const before = (await overview(cookie)).totals.games_started
+    const host = await create()
+    for (let i = 0; i < 5; i++) await join_(host.code, `p${i}`)
+    const hws = await phone(host.code, host.token)
+    hws.act({ type: 'start_game' })
+    const after = await overview(cookie, (o) => o.totals.games_started === before + 1)
+    expect(after.rooms.find((r: Json) => r.code === host.code).phase).toBe('roles')
+    hws.ws.close()
+  })
+
+  test('前端錯誤會歸類、推播，並遮掉 token 和房號', async () => {
+    const cookie = await login()
+    const report = (n: number) => ({
+      place: '/r/:code',
+      message: `TypeError: <boom> ${n}`,
+      stack: 'at wss://x/ws/ABCD?token=SECRET',
+    })
+    for (const n of [1, 2]) expect((await clientError(report(n))).status).toBe(200)
+    const find = (o: Json) => o.errors.find((e: Json) => e.message.includes('<boom>'))
+    const seen = await overview(cookie, (o) => find(o)?.count === 2 && o.alerts[0]?.delivery === 'sent')
+    expect(find(seen)).toMatchObject({ source: 'client', resolved_at: null, stack: 'at wss://x/ws/:code?token=***' })
+    expect(pushed).toHaveLength(1)
+    expect(pushed[0]).toContain('&lt;boom&gt;')
+
+    expect((await call(`errors/${find(seen).id}/resolve`, { cookie, body: {} })).status).toBe(200)
+    expect(find(await overview(cookie)).resolved_at).not.toBeNull()
+    await clientError(report(3)) // 又出現就重新打開
+    await overview(cookie, (o) => find(o).resolved_at === null)
+  })
+
+  test('錯誤回報擋掉過大、格式錯誤和太頻繁的請求', async () => {
+    expect((await clientError({ message: 'x'.repeat(9000) }, '192.0.2.60')).status).toBe(413)
+    expect((await clientError({ nope: 1 }, '192.0.2.60')).status).toBe(422)
+    const many = await Promise.all(Array.from({ length: 15 }, () => clientError({ message: 'flood' }, '192.0.2.61')))
+    expect(many.filter((r) => r.status === 429).length).toBeGreaterThan(0)
+  })
+
+  test('測試告警', async () => {
+    const cookie = await login()
+    const res = await call('test-alert', { cookie, body: {} })
+    expect(await res.json()).toEqual({ delivery: 'sent' })
+    expect(pushed.at(-1)).toContain('測試告警')
+  })
 })

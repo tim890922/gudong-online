@@ -109,6 +109,15 @@ const ZODIAC = ['鼠', '牛', '虎', '兔', '龍', '蛇', '馬', '羊', '猴', '
       <AppButton class="mt-3" variant="secondary" block :disabled="!codeOk" @click="join">加入房間</AppButton>
     </section>
 
+    <section class="mt-8 px-1 leading-relaxed">
+      <h2 class="font-display text-2xl">怎麼用</h2>
+      <ol class="mt-2 list-decimal space-y-1.5 pl-5 text-mist">
+        <li>6–8 人圍坐一桌，其中一人建立房間，其他人掃 QR code 或輸入房號加入。</li>
+        <li>系統隨機發角色，也可以照實體角色卡輸入。身分只有自己的手機看得到。</li>
+        <li>輪到你時在手機上鑑定獸首、使用技能，討論後投票，最後鑑人並自動計分。</li>
+      </ol>
+    </section>
+
     <RouterLink to="/rules" class="mt-8 block text-center text-gilt underline-offset-4 hover:underline">規則速查</RouterLink>
     <p class="mt-6 text-center text-xs text-mist/70">
       粉絲製作的桌遊輔助工具，與官方無關。規則參考自

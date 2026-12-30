@@ -24,7 +24,7 @@ const PAGES: Record<string, Page> = {
 
 export async function page(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
-  const path = url.pathname.replace(/(.)\/+$/, '$1')
+  const path = url.pathname.replace(/(.)\/$/, '$1')
   const origin = siteOrigin(request, env)
   const listed = Object.hasOwn(PAGES, path)
   const { title, description } = listed ? PAGES[path] : PAGES['/']
@@ -87,7 +87,7 @@ export function sitemap(request: Request, env: Env): Response {
 }
 
 function siteOrigin(request: Request, env: Env): string {
-  return env.PUBLIC_BASE_URL.replace(/\/+$/, '') || new URL(request.url).origin
+  return env.PUBLIC_BASE_URL.replace(/\/$/, '') || new URL(request.url).origin
 }
 
 function jsonLd(origin: string, description: string): string {

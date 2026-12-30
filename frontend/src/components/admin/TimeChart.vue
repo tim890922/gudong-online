@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 /** 時間序列圖：line 是單一折線，bar 是堆疊長條。滑鼠、觸控或方向鍵可以看每一點的數值。 */
 const props = defineProps<{
@@ -24,6 +24,12 @@ onMounted(() => {
   observer.observe(box.value!)
 })
 onBeforeUnmount(() => observer?.disconnect())
+
+// 換時間範圍後點數會變，舊的位置可能已經不存在；要在重畫之前清掉
+watch(
+  () => props.points.length,
+  () => (active.value = null),
+)
 
 const total = (values: number[]) => values.reduce((a, b) => a + b, 0)
 const top = computed(() => {

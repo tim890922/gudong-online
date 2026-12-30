@@ -58,9 +58,11 @@ export async function page(request: Request, env: Env): Promise<Response> {
     .on('meta[name="description"]', { element: (e) => void e.setAttribute('content', description) })
     .on('head', { element: (e) => void e.append(tags.join('\n'), { html: true }) })
     .transform(response)
-  if (listed) return html
-  // 房間和後台不該被搜尋到。這裡用 noindex 而不是 robots.txt：擋爬取的話 Google 反而看不到 noindex
   const headers = new Headers(html.headers)
+  // 內容已經改過，不能沿用靜態檔的 ETag，否則改了設定瀏覽器還是用舊的
+  headers.delete('ETag')
+  if (listed) return new Response(html.body, { status: html.status, headers })
+  // 房間和後台不該被搜尋到。這裡用 noindex 而不是 robots.txt：擋爬取的話 Google 反而看不到 noindex
   headers.set('X-Robots-Tag', 'noindex')
   if (path === '/admin') {
     headers.set('X-Frame-Options', 'DENY')

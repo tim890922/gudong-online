@@ -69,11 +69,14 @@ async function load() {
   }
 }
 
-/** 只在看得到畫面時更新；範圍越長，資料越多也變得越慢，更新就不用那麼勤。 */
+// 讀取額度和遊戲房間共用：範圍越長，一次要讀的資料越多，就更新得越慢
+const REFRESH_MS: Record<Range, number> = { '24h': 60_000, '7d': 600_000, '30d': 1_800_000 }
+
+/** 只在看得到畫面時更新。 */
 function schedule() {
   window.clearTimeout(timer)
   if (screen.value !== 'ready' || document.hidden) return
-  timer = window.setTimeout(load, range.value === '24h' ? 30_000 : 300_000)
+  timer = window.setTimeout(load, REFRESH_MS[range.value])
 }
 function onVisible() {
   if (document.hidden) window.clearTimeout(timer)

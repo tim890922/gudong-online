@@ -272,6 +272,7 @@ describe('SEO', () => {
   test('首頁和規則頁可以收錄，各有自己的標題與 canonical', async () => {
     const home = await get('/')
     expect(home.headers.get('x-robots-tag')).toBeNull()
+    expect(home.headers.get('etag')).toBeNull()
     const html = await home.text()
     expect(html).toContain('<link rel="canonical" href="https://game.example.com/" />')
     expect(html).toContain('<meta name="google-site-verification" content="google-code" />')
@@ -430,6 +431,14 @@ describe('後台', () => {
     expect(find(await overview(cookie)).resolved_at).not.toBeNull()
     await clientError(report(3)) // 又出現就重新打開
     await overview(cookie, (o) => find(o).resolved_at === null)
+  })
+
+  test('冷卻中沒通知到的新錯誤，後台看得到但不會重複推播', async () => {
+    const cookie = await login()
+    const before = pushed.length
+    await clientError({ message: 'Error: 第二種' }, '192.0.2.70')
+    await overview(cookie, (o) => o.errors.some((e: Json) => e.message.includes('第二種') && e.alerted === 0))
+    expect(pushed).toHaveLength(before)
   })
 
   test('錯誤回報擋掉過大、格式錯誤和太頻繁的請求', async () => {

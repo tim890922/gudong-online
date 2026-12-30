@@ -18,7 +18,8 @@ const LOGIN_WINDOW = 15 * MINUTE
 const LOGIN_MAX_FAILURES = 5
 export const SESSION_TTL = 12 * HOUR
 
-const MAX_ERROR_KINDS = 300
+/** 伺服器和前端各自的上限：前端錯誤誰都能送，不能把伺服器的錯誤擠掉。 */
+const MAX_ERROR_KINDS = 200
 /** 每小時最多寫入幾筆錯誤，超過就丟掉：前端錯誤的端點是公開的，不能讓它吃光寫入額度。 */
 const HOURLY_ERROR_CAP = { server: 1000, client: 200 }
 const SPIKE_WINDOW = 2 * BUCKET
@@ -59,7 +60,7 @@ const EVENT_COLUMN: Record<RoomEvent, string> = {
   finished: 'games_finished',
 }
 
-type AlertKind = 'new_error' | 'spike' | 'test'
+type AlertKind = `${'new_error' | 'spike'}:${ErrorReport['source']}` | 'test'
 
 export class Monitor extends DurableObject<Env> {
   private readonly sql: SqlStorage
@@ -84,7 +85,8 @@ export class Monitor extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS errors (
         id TEXT PRIMARY KEY, source TEXT NOT NULL, place TEXT NOT NULL, message TEXT NOT NULL,
         stack TEXT NOT NULL, agent TEXT NOT NULL, count INTEGER NOT NULL,
-        first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, resolved_at INTEGER
+        first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, resolved_at INTEGER,
+        alerted INTEGER NOT NULL DEFAULT 0
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS alerts (
         id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -205,18 +207,20 @@ export class Monitor extends DurableObject<Env> {
     // 數字不同（id、行號）視為同一種錯誤
     const id = (await sha256(`${report.source}|${place}|${message.replace(/\d+/g, '#')}`)).slice(0, 16)
     const known = this.sql
-      .exec<{ resolved_at: number | null }>('SELECT resolved_at FROM errors WHERE id = ?', id)
+      .exec<{ resolved_at: number | null; alerted: number }>('SELECT resolved_at, alerted FROM errors WHERE id = ?', id)
       .toArray()[0]
     if (known) {
       this.sql.exec(
-        `UPDATE errors SET count = count + 1, last_at = ?, message = ?, stack = ?, agent = ?, resolved_at = NULL
+        `UPDATE errors SET count = count + 1, last_at = ?, message = ?, stack = ?, agent = ?, resolved_at = NULL,
+                           alerted = IIF(resolved_at IS NULL, alerted, 0)
          WHERE id = ?`,
         now, message, stack, agent, id,
       )
     } else {
       this.sql.exec(
-        `DELETE FROM errors WHERE id IN (SELECT id FROM errors ORDER BY last_at DESC LIMIT -1 OFFSET ?)`,
-        MAX_ERROR_KINDS - 1,
+        `DELETE FROM errors WHERE id IN
+           (SELECT id FROM errors WHERE source = ? ORDER BY last_at DESC LIMIT -1 OFFSET ?)`,
+        report.source, MAX_ERROR_KINDS - 1,
       )
       this.sql.exec(
         `INSERT INTO errors (id, source, place, message, stack, agent, count, first_at, last_at)
@@ -226,19 +230,22 @@ export class Monitor extends DurableObject<Env> {
     }
 
     const from = report.source === 'server' ? '伺服器' : '玩家瀏覽器'
-    if (!known || known.resolved_at !== null) {
-      const title = known ? `已處理的錯誤又出現了（${from}）` : `出現新的錯誤（${from}）`
-      await this.alert('new_error', title, `${place}：${message}`, NEW_ERROR_COOLDOWN)
+    if (!known?.alerted || known.resolved_at !== null) {
+      const title = known?.resolved_at ? `已處理的錯誤又出現了（${from}）` : `出現新的錯誤（${from}）`
+      const sent = await this.alert(`new_error:${report.source}`, title, `${place}：${message}`, NEW_ERROR_COOLDOWN)
+      // 冷卻中沒發出去的，下次再出現時補發
+      if (sent !== null) this.sql.exec('UPDATE errors SET alerted = 1 WHERE id = ?', id)
     }
     const recent = this.sql
       .exec<{ n: number }>(
-        'SELECT COALESCE(SUM(errors_server + errors_client), 0) AS n FROM buckets WHERE t > ?',
+        `SELECT COALESCE(SUM(errors_${report.source}), 0) AS n FROM buckets WHERE t > ?`,
         now - SPIKE_WINDOW,
       )
       .one().n
     const threshold = Number(this.env.ALERT_ERROR_COUNT) || 20
     if (recent >= threshold) {
-      await this.alert('spike', '錯誤量暴增', `最近 10 分鐘內有 ${recent} 次錯誤（門檻 ${threshold} 次）`, SPIKE_COOLDOWN)
+      const detail = `最近 10 分鐘內有 ${recent} 次錯誤（門檻 ${threshold} 次）`
+      await this.alert(`spike:${report.source}`, `錯誤量暴增（${from}）`, detail, SPIKE_COOLDOWN)
     }
   }
 
@@ -251,7 +258,7 @@ export class Monitor extends DurableObject<Env> {
     return ++this.accepted[source] <= HOURLY_ERROR_CAP[source]
   }
 
-  /** 同一類告警在冷卻時間內只發一次；冷卻中的新錯誤仍然看得到，只是不另外通知。 */
+  /** 同一類告警在冷卻時間內只發一次，冷卻中回傳 null。 */
   private async alert(kind: AlertKind, title: string, detail: string, cooldown: number): Promise<string | null> {
     const now = Date.now()
     const recent = this.sql.exec('SELECT 1 FROM alerts WHERE kind = ? AND at > ? LIMIT 1', kind, now - cooldown)
@@ -352,30 +359,30 @@ export class Monitor extends DurableObject<Env> {
         .toArray()
         .map((r) => [r.slot, r.online]),
     )
-    const bars = new Map(
-      this.sql
-        .exec<{ slot: number; server: number; client: number; started: number }>(
-          `SELECT CAST((t - ?1) / ?2 AS INTEGER) AS slot, SUM(errors_server) AS server,
-                  SUM(errors_client) AS client, SUM(games_started) AS started
-           FROM buckets WHERE t >= ?1 GROUP BY 1`,
-          barFrom, bar,
-        )
-        .toArray()
-        .map((r) => [r.slot, r]),
-    )
-    const totals = this.sql
+    // 免費方案每天能讀的列數有限，而且和房間共用，所以總計直接從長條加總，不再掃一次
+    const slots = this.sql
       .exec<Record<
-        'online_peak' | 'rooms_created' | 'players_joined' | 'games_started' | 'games_finished' | 'errors',
+        'slot' | 'online_peak' | 'rooms_created' | 'players_joined' | 'started' | 'finished' | 'server' | 'client',
         number
       >>(
-        `SELECT COALESCE(MAX(online_peak), 0) AS online_peak, COALESCE(SUM(rooms_created), 0) AS rooms_created,
-                COALESCE(SUM(players_joined), 0) AS players_joined, COALESCE(SUM(games_started), 0) AS games_started,
-                COALESCE(SUM(games_finished), 0) AS games_finished,
-                COALESCE(SUM(errors_server + errors_client), 0) AS errors
-         FROM buckets WHERE t >= ?`,
-        barFrom,
+        `SELECT CAST((t - ?1) / ?2 AS INTEGER) AS slot, MAX(online_peak) AS online_peak,
+                SUM(rooms_created) AS rooms_created, SUM(players_joined) AS players_joined,
+                SUM(games_started) AS started, SUM(games_finished) AS finished,
+                SUM(errors_server) AS server, SUM(errors_client) AS client
+         FROM buckets WHERE t >= ?1 GROUP BY 1`,
+        barFrom, bar,
       )
-      .one()
+      .toArray()
+    const bars = new Map(slots.map((r) => [r.slot, r]))
+    const sum = (pick: (r: (typeof slots)[number]) => number) => slots.reduce((n, r) => n + pick(r), 0)
+    const totals = {
+      online_peak: Math.max(0, ...slots.map((r) => r.online_peak)),
+      rooms_created: sum((r) => r.rooms_created),
+      players_joined: sum((r) => r.players_joined),
+      games_started: sum((r) => r.started),
+      games_finished: sum((r) => r.finished),
+      errors: sum((r) => r.server + r.client),
+    }
 
     return {
       now,

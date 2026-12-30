@@ -28,6 +28,9 @@
 cloudflare/src/
   engine/      規則引擎（TypeScript，和 backend/app/engine 逐行對應）
   room.ts      房間的 Durable Object：WebSocket、存檔、閒置清房
+  monitor.ts   監控的 Durable Object：線上人數、錯誤、告警、後台登入
+  admin.ts     後台 API（帳密登入）
+  pages.ts     SEO：頁面標題、canonical、分享預覽、robots.txt、sitemap.xml
   index.ts     Worker 入口：REST、把 WebSocket 轉給房間、其餘交給前端靜態檔
 backend/app/
   engine/      規則引擎（純 Python，不依賴 FastAPI）
@@ -112,6 +115,38 @@ npx wrangler tail                         # 看即時 log
 - 免費方案每天 10 萬次請求，Durable Object 另有每天 10 萬次寫入的額度。一局大約幾百次，同時開很多桌也用不完。前端的心跳由 Cloudflare 直接回覆，不吵醒 Durable Object，也不算額度。
 - 房間閒置 12 小時（`wrangler.jsonc` 的 `ROOM_TTL_HOURS`）後由 alarm 清除。重新部署不會影響進行中的房間，連線會自動重連。
 - 要用自己的網域時，在 Cloudflare 後台幫 Worker 加 Custom Domain，並把 `PUBLIC_BASE_URL` 設成那個網址（影響邀請連結和 QR code）。
+
+## 後台監控（只有 Cloudflare 版）
+
+網址是 `/admin`，用帳密登入。帳密存在 Cloudflare 的 secret，沒設定時後台整個關閉。設定一次就好，之後部署不會被蓋掉：
+
+```bash
+cd cloudflare
+npx wrangler secret put ADMIN_USERNAME
+npx wrangler secret put ADMIN_PASSWORD      # 請用密碼管理器產生的長密碼
+npx wrangler secret put ALERT_WEBHOOK_URL   # 選填：Discord 或 Slack 的 incoming webhook
+```
+
+- **線上人數**：目前在線玩家、有人在線的房間、每段時間的最高在線、開房數與局數。「在線」指連著房間的玩家，停在首頁或規則頁的訪客不算。
+- **錯誤告警**：伺服器和玩家瀏覽器的錯誤，同一種會合併。出現新的錯誤，或 10 分鐘內累計 `ALERT_ERROR_COUNT`（預設 20）次時發告警；有設 webhook 就會推播。
+- 同一來源登入失敗 5 次會鎖 15 分鐘。改密碼會讓所有人登出。
+- 資料保留 31 天，不存玩家暱稱和遊戲內容。
+- 整個網站掛掉時，後台自己也發不出告警。需要的話另外用 UptimeRobot 之類的服務監看 `/api/health`。
+
+本機開發：把 `cloudflare/.dev.vars.example` 複製成 `.dev.vars` 並填上帳密。
+
+## 讓 Google 找到（只有 Cloudflare 版）
+
+首頁和規則頁會自動帶上標題、說明、canonical、分享預覽圖和結構化資料，`/robots.txt` 和 `/sitemap.xml` 也會自動產生；房間和後台標成 `noindex`。剩下的要用你的 Google 帳號做一次：
+
+1. 打開 [Google Search Console](https://search.google.com/search-console)，新增資源時選「**網址前置字元**」，貼上完整網址（`https://…/`）。`workers.dev` 不能用「網域」那一種，因為需要改 DNS。
+2. 驗證方式選「**HTML 標記**」，複製 `content="…"` 裡的那一串，填到 `cloudflare/wrangler.jsonc` 的 `GOOGLE_SITE_VERIFICATION`，重新部署後回去按「驗證」。驗證後不要把這個值刪掉。
+3. 左邊「Sitemap」輸入 `sitemap.xml` 並提交。
+4. 上方「網址審查」貼上首頁網址，按「要求建立索引」；`/rules` 也做一次。
+
+收錄通常要幾天到幾週，而且 Google 不保證收錄。想確認有沒有收錄，可以在 Google 搜尋 `site:你的網址`。
+
+如果打算換成自己的網域，建議先換好（並設定 `PUBLIC_BASE_URL`）再註冊，免得搜尋排名要重新累積。
 
 ## 自架：用 Docker 跑 Python 版
 

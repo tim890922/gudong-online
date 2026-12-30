@@ -1,0 +1,5 @@
+# 本機開發用：複製成 .dev.vars（不會進 git）。線上版用 npx wrangler secret put <名稱>
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=
+# 選填：Discord 或 Slack 的 incoming webhook，有新錯誤時推播
+ALERT_WEBHOOK_URL=

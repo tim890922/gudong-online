@@ -1,7 +1,8 @@
 /**
- * Worker 入口：REST API、把 WebSocket 轉給房間的 Durable Object，其餘交給靜態資源（前端）。
+ * Worker 入口：REST API、把 WebSocket 轉給房間的 Durable Object、替頁面補上 SEO 標籤，其餘交給靜態資源（前端）。
  */
 
+import { admin, clientIp } from './admin'
 import { charLength, isObject } from './engine/actions'
 import {
   BRANCHES,
@@ -14,8 +15,11 @@ import {
   ZODIAC,
 } from './engine/constants'
 import { ROLE_INFO } from './engine/roles'
+import { captureError, monitorOf } from './monitor'
+import { page, robots, sitemap } from './pages'
 import type { Credentials } from './room'
 
+export { Monitor } from './monitor'
 export { GameRoom } from './room'
 
 // 排除 0/O、1/I 這類容易看錯的字元
@@ -23,15 +27,30 @@ const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const CODE_LENGTH = 4
 const CODE_PATTERN = new RegExp(`^[${ROOM_ALPHABET}]{${CODE_LENGTH}}$`)
 const CLOSE_UNKNOWN = 4004
+const MAX_ERROR_BYTES = 8192
 
 export default {
-  async fetch(request, env): Promise<Response> {
-    const url = new URL(request.url)
-    if (url.pathname.startsWith('/ws/')) return socket(request, env, url.pathname.slice(4))
-    if (url.pathname.startsWith('/api/')) return api(request, env, url.pathname.slice(5))
-    return env.ASSETS.fetch(request)
+  async fetch(request, env, ctx): Promise<Response> {
+    const { pathname } = new URL(request.url)
+    try {
+      return await route(request, env, ctx, pathname)
+    } catch (e) {
+      const place = pathname.replace(/^\/(ws|api\/rooms)\/[^/]+/, '/$1/:code')
+      ctx.waitUntil(captureError(env, `${request.method} ${place}`, e))
+      return json({ detail: '伺服器發生錯誤，請稍後再試' }, 500)
+    }
   },
 } satisfies ExportedHandler<Env>
+
+async function route(request: Request, env: Env, ctx: ExecutionContext, path: string): Promise<Response> {
+  if (path.startsWith('/ws/')) return socket(request, env, path.slice(4))
+  if (path.startsWith('/api/admin/')) return admin(request, env, path.slice(11))
+  if (path === '/api/client-errors') return only(request.method, 'POST', () => clientError(request, env, ctx))
+  if (path.startsWith('/api/')) return api(request, env, path.slice(5))
+  if (path === '/robots.txt') return robots(request, env)
+  if (path === '/sitemap.xml') return sitemap(request, env)
+  return page(request, env)
+}
 
 // ---------------------------------------------------------------- REST
 
@@ -62,7 +81,7 @@ async function createRoom(request: Request, env: Env): Promise<Response> {
     const cred = await env.ROOMS.getByName(code).create(code, name)
     if (cred) return json(cred satisfies Credentials)
   }
-  return json({ detail: '找不到可用的房號' }, 500)
+  throw new Error('找不到可用的房號')
 }
 
 async function roomSummary(env: Env, raw: string): Promise<Response> {
@@ -81,6 +100,28 @@ async function joinRoom(request: Request, env: Env, raw: string): Promise<Respon
   const result = await env.ROOMS.getByName(code).join(name)
   if ('status' in result) return json({ detail: result.detail }, result.status)
   return json(result)
+}
+
+/** 玩家瀏覽器回報的 JavaScript 錯誤。任何人都能送，所以限制大小和頻率，內容也不可信。 */
+async function clientError(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const { success } = await env.CLIENT_ERROR_LIMITER.limit({ key: clientIp(request) })
+  if (!success) return json({ detail: '回報太頻繁' }, 429)
+  if (!(Number(request.headers.get('Content-Length')) <= MAX_ERROR_BYTES)) return json({ detail: '內容太長' }, 413)
+  const body: unknown = await request.json().catch(() => null)
+  if (!isObject(body) || typeof body.message !== 'string') return json({ detail: '格式不正確' }, 422)
+  const text = (value: unknown) => (typeof value === 'string' ? value : '')
+  ctx.waitUntil(
+    monitorOf(env)
+      .reportError({
+        source: 'client',
+        place: text(body.place),
+        message: body.message,
+        stack: text(body.stack),
+        agent: request.headers.get('User-Agent') ?? '',
+      })
+      .catch((e: unknown) => console.error('錯誤回報失敗', e)),
+  )
+  return json({ ok: true })
 }
 
 /** 暱稱：1–12 個字、去掉前後空白後不能是空的；不合格時回傳 422 的回應。 */

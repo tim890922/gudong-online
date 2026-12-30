@@ -5,26 +5,50 @@
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
 
-  // 前端 build 的結果；/api 和 /ws 先交給 Worker，其餘路徑找不到檔案時回 index.html
+  // 前端 build 的結果；API 和頁面（要補 SEO 標籤）先交給 Worker，其餘路徑找不到檔案時回 index.html
   "assets": {
     "directory": "../frontend/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/ws/*"]
+    "run_worker_first": [
+      "/api/*",
+      "/ws/*",
+      "/",
+      "/rules",
+      "/rules/",
+      "/r/*",
+      "/admin",
+      "/admin/",
+      "/robots.txt",
+      "/sitemap.xml"
+    ]
   },
 
-  // 一個房間一個 Durable Object（SQLite 版，免費方案可用）
+  // 一個房間一個 Durable Object，另外一個負責監控（SQLite 版，免費方案可用）
   "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "GameRoom" }]
+    "bindings": [
+      { "name": "ROOMS", "class_name": "GameRoom" },
+      { "name": "MONITOR", "class_name": "Monitor" }
+    ]
   },
   "exports": {
-    "GameRoom": { "type": "durable-object", "storage": "sqlite" }
+    "GameRoom": { "type": "durable-object", "storage": "sqlite" },
+    "Monitor": { "type": "durable-object", "storage": "sqlite" }
   },
+
+  // 前端錯誤回報是公開的端點，每個 IP 每分鐘最多 10 次
+  "ratelimits": [
+    { "name": "CLIENT_ERROR_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }
+  ],
 
   "vars": {
     // 對外網址：用來產生邀請連結和 QR code。留空時使用瀏覽器目前的網址。
     "PUBLIC_BASE_URL": "",
     // 房間閒置多久後清除（小時）
-    "ROOM_TTL_HOURS": "12"
+    "ROOM_TTL_HOURS": "12",
+    // 10 分鐘內累計幾次錯誤就發「錯誤量暴增」告警
+    "ALERT_ERROR_COUNT": "20",
+    // Google Search Console 的 HTML 標記驗證碼（content 裡的那一串，本來就是公開的）
+    "GOOGLE_SITE_VERIFICATION": ""
   }
 }
